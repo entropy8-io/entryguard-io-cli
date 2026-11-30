@@ -43,6 +43,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	// Any method: the gateway may replay the original request's method on the auth call
 	mux.HandleFunc("/authz/{policy}", s.handleAuthz)
+	// Envoy's ext_authz appends the original request path to the configured prefix
+	// (/authz/preview/some/page); the rest is ignored, only the policy name counts
+	mux.HandleFunc("/authz/{policy}/{rest...}", s.handleAuthz)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))

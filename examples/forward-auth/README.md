@@ -14,6 +14,10 @@ Files here:
 - `nginx.conf`: `auth_request` snippet
 - `apisix-plugin.json`: `forward-auth` plugin configuration
 
+Recipes for ingress-nginx, Traefik, Envoy, Envoy Gateway, Istio, Caddy and HAProxy are in the
+guide. Envoy-based gateways append the request path to the URL, so the agent also answers
+`/authz/<policy>/...` (0.8.1 and newer).
+
 The client address header is the security boundary: the gateway must set it to the address it
 accepted the connection from and never pass through what the client sent. The agent uses the
 last entry of the header named in `client_ip_header`.

@@ -226,6 +226,16 @@ func TestServerAnswersTheGateway(t *testing.T) {
 	if rec, body := call(t, h, "GET", "/authz/other", "198.51.100.7"); rec.Code != http.StatusForbidden || body.Reason != ReasonUnknownPolicy {
 		t.Fatalf("unknown policy: %d %+v", rec.Code, body)
 	}
+	// Envoy appends the original path; it must not change which policy is asked
+	if rec, body := call(t, h, "GET", "/authz/preview/some/page?x=1", "198.51.100.7"); rec.Code != http.StatusOK || body.Policy != "preview" {
+		t.Fatalf("path suffix, allowed: %d %+v", rec.Code, body)
+	}
+	if rec, body := call(t, h, "GET", "/authz/preview/../other", "192.0.2.1"); rec.Code == http.StatusOK || body.Allowed {
+		t.Fatalf("path suffix, denied client: %d %+v", rec.Code, body)
+	}
+	if rec, body := call(t, h, "GET", "/authz/other/preview", "198.51.100.7"); rec.Code != http.StatusForbidden || body.Reason != ReasonUnknownPolicy {
+		t.Fatalf("policy is the first segment only: %d %+v", rec.Code, body)
+	}
 	if rec, _ := call(t, h, "GET", "/authz/", "198.51.100.7"); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing policy segment: %d", rec.Code)
 	}

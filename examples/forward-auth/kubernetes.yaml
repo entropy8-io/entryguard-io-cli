@@ -25,7 +25,7 @@ spec:
     spec:
       containers:
         - name: eg-agent
-          image: ghcr.io/entropy8-io/eg-agent:0.8.0
+          image: ghcr.io/entropy8-io/eg-agent:0.8.1
           env:
             - name: EG_AGENT_NAME
               value: gateway-auth
