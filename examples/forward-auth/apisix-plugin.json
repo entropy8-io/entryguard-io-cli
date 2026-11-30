@@ -1,0 +1,9 @@
+{
+  "plugins": {
+    "forward-auth": {
+      "uri": "http://eg-agent.entryguard.svc.cluster.local:9000/authz/preview",
+      "request_method": "GET",
+      "timeout": 2000
+    }
+  }
+}

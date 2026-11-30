@@ -29,6 +29,18 @@ type Config struct {
 	Agent     AgentConfig     `yaml:"agent"`
 	Execution ExecutionConfig `yaml:"execution"`
 	Tunnel    TunnelConfig    `yaml:"tunnel"`
+	// ForwardAuth turns the agent into the decision service of an HTTP gateway.
+	ForwardAuth ForwardAuthConfig `yaml:"forward_auth"`
+}
+
+type ForwardAuthConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Listen is the address the gateway calls, e.g. ":9000".
+	Listen string `yaml:"listen"`
+	// ClientIPHeader is the header in which the gateway passes the client address.
+	// The last entry of a comma-separated list is used.
+	ClientIPHeader string        `yaml:"client_ip_header"`
+	SyncInterval   time.Duration `yaml:"sync_interval"`
 }
 
 type ServerConfig struct {
@@ -87,6 +99,21 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Execution.Shell = DefaultShell
 	}
 
+	if cfg.ForwardAuth.Listen == "" {
+		cfg.ForwardAuth.Listen = ":9000"
+	}
+	if cfg.ForwardAuth.ClientIPHeader == "" {
+		cfg.ForwardAuth.ClientIPHeader = "X-Forwarded-For"
+	}
+	if cfg.ForwardAuth.SyncInterval <= 0 {
+		cfg.ForwardAuth.SyncInterval = 3 * time.Second
+	}
+	if cfg.ForwardAuth.SyncInterval < time.Second {
+		cfg.ForwardAuth.SyncInterval = time.Second
+	}
+
+	applyEnv(cfg)
+
 	if cfg.Server.URL == "" {
 		return nil, fmt.Errorf("server.url is required")
 	}
@@ -98,6 +125,20 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// applyEnv lets a container take its secret and identity from the environment (a Kubernetes
+// Secret, for instance) instead of the mounted config file.
+func applyEnv(cfg *Config) {
+	if v := os.Getenv("EG_AGENT_SERVER_URL"); v != "" {
+		cfg.Server.URL = v
+	}
+	if v := os.Getenv("EG_AGENT_API_KEY"); v != "" {
+		cfg.Server.APIKey = v
+	}
+	if v := os.Getenv("EG_AGENT_NAME"); v != "" {
+		cfg.Agent.Name = v
+	}
 }
 
 func WriteConfig(path string, cfg *Config) error {

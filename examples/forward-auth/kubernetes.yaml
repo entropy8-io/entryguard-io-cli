@@ -1,0 +1,55 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eg-agent
+  namespace: entryguard
+data:
+  config.yml: |
+    server:
+      url: "https://app.entryguard.io/api/v1"
+    forward_auth:
+      enabled: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eg-agent
+  namespace: entryguard
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: eg-agent }
+  template:
+    metadata:
+      labels: { app: eg-agent }
+    spec:
+      containers:
+        - name: eg-agent
+          image: ghcr.io/entropy8-io/eg-agent:0.7.0
+          env:
+            - name: EG_AGENT_NAME
+              value: gateway-auth
+            - name: EG_AGENT_API_KEY
+              valueFrom:
+                secretKeyRef: { name: eg-agent, key: api-key }
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet: { path: /readyz, port: 9000 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 9000 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/eg-agent }
+      volumes:
+        - name: config
+          configMap: { name: eg-agent }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eg-agent
+  namespace: entryguard
+spec:
+  selector: { app: eg-agent }
+  ports:
+    - port: 9000

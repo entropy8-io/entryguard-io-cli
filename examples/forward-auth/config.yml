@@ -1,0 +1,12 @@
+server:
+  url: "https://app.entryguard.io/api/v1"
+  api_key: "eg_your_api_key_here"   # or set EG_AGENT_API_KEY
+
+agent:
+  name: "gateway-auth"              # all replicas share one name and one key
+
+forward_auth:
+  enabled: true
+  listen: ":9000"
+  client_ip_header: "X-Forwarded-For"
+  sync_interval: 3s

@@ -1,0 +1,148 @@
+package forwardauth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// Server answers the gateway's authorization requests: GET /authz/{policy}.
+type Server struct {
+	store          *Store
+	clientIPHeader string
+	httpServer     *http.Server
+	allowed        atomic.Int64
+	denied         atomic.Int64
+	now            func() time.Time
+}
+
+// NewServer builds the decision server. clientIPHeader names the request header in which the
+// gateway passes the address it accepted the connection from.
+func NewServer(store *Store, listen, clientIPHeader string) *Server {
+	s := &Server{store: store, clientIPHeader: clientIPHeader, now: time.Now}
+	s.httpServer = &http.Server{
+		Addr:              listen,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// Any method: the gateway may replay the original request's method on the auth call
+	mux.HandleFunc("/authz/{policy}", s.handleAuthz)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !s.store.Ready() {
+			http.Error(w, "waiting for the first policy sync", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ready\n"))
+	})
+	return mux
+}
+
+type authzBody struct {
+	Allowed  bool   `json:"allowed"`
+	Reason   string `json:"reason"`
+	Policy   string `json:"policy"`
+	ClientIP string `json:"clientIp,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+func (s *Server) handleAuthz(w http.ResponseWriter, r *http.Request) {
+	policy := r.PathValue("policy")
+	body := authzBody{Policy: policy}
+
+	var decision Decision
+	addr, ok := ClientIP(r.Header.Get(s.clientIPHeader))
+	if !ok {
+		// Without an address there is nothing to check; never fall back to the socket address,
+		// which is the gateway itself
+		decision = Decision{Status: http.StatusForbidden, Reason: ReasonNoClientIP}
+		body.Message = "The gateway did not send the client address in the " + s.clientIPHeader + " header."
+	} else {
+		body.ClientIP = addr.String()
+		decision = s.store.Decide(policy, addr, s.now())
+	}
+
+	body.Allowed = decision.Allowed
+	body.Reason = decision.Reason
+	if decision.Allowed {
+		s.allowed.Add(1)
+	} else {
+		s.denied.Add(1)
+		if body.Message == "" && decision.Reason == ReasonNotAllowed {
+			body.Message = "This address is not allowed. Start an EntryGuard session to get access."
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-EntryGuard-Decision", decision.Reason)
+	w.WriteHeader(decision.Status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// ClientIP reads the client address from a header value. With a comma-separated list it takes
+// the last entry: that is the one the nearest proxy appended, while everything before it came
+// from the client and can be forged.
+func ClientIP(header string) (netip.Addr, bool) {
+	parts := strings.Split(header, ",")
+	value := strings.TrimSpace(parts[len(parts)-1])
+	if value == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(value); err == nil {
+		return addr.Unmap(), true
+	}
+	// "198.51.100.7:51234" or "[2001:db8::1]:51234"
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// Run serves until Stop is called.
+func (s *Server) Run() {
+	log.Printf("[forward-auth] listening on %s (client address from %s)", s.httpServer.Addr, s.clientIPHeader)
+	go s.logCounters()
+	if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("[forward-auth] server failed: %v", err)
+	}
+}
+
+func (s *Server) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.httpServer.Shutdown(ctx)
+}
+
+// One line a minute instead of one per request: this sits in the request path of a gateway.
+func (s *Server) logCounters() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		allowed, denied := s.allowed.Swap(0), s.denied.Swap(0)
+		if allowed+denied > 0 {
+			log.Printf("[forward-auth] last minute: %d allowed, %d denied", allowed, denied)
+		}
+	}
+}

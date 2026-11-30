@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/entryguard-io/cli/internal/agent"
+	"github.com/entryguard-io/cli/internal/agent/forwardauth"
 	"github.com/entryguard-io/cli/internal/agent/tunnel"
 	"github.com/spf13/cobra"
 )
@@ -181,6 +182,17 @@ func runAgent() error {
 		log.Printf("[tunnel] connecting to edge at %s", cfg.Tunnel.EdgeURL)
 	}
 
+	// Start the forward-auth decision server if enabled
+	var faServer *forwardauth.Server
+	var faSyncer *forwardauth.Syncer
+	if cfg.ForwardAuth.Enabled {
+		store := forwardauth.NewStore()
+		faSyncer = forwardauth.NewSyncer(client, store, cfg.ForwardAuth.SyncInterval)
+		faServer = forwardauth.NewServer(store, cfg.ForwardAuth.Listen, cfg.ForwardAuth.ClientIPHeader)
+		go faSyncer.Run()
+		go faServer.Run()
+	}
+
 	// Start poller for script commands
 	executor := agent.NewExecutor(cfg.Execution.Shell, cfg.Execution.Timeout)
 	poller := agent.NewPoller(client, executor, cfg.Agent.PollInterval)
@@ -195,6 +207,10 @@ func runAgent() error {
 		log.Println("shutting down...")
 		if tunnelConn != nil {
 			tunnelConn.Stop()
+		}
+		if faServer != nil {
+			faSyncer.Stop()
+			faServer.Stop()
 		}
 		poller.Stop()
 	}()
@@ -227,6 +243,11 @@ func runStatus() error {
 	fmt.Printf("Server:   %s\n", cfg.Server.URL)
 	fmt.Printf("Agent:    %s\n", cfg.Agent.Name)
 	fmt.Printf("Tunnel:   %v\n", cfg.Tunnel.Enabled)
+	if cfg.ForwardAuth.Enabled {
+		fmt.Printf("Forward auth: %s (client address from %s)\n", cfg.ForwardAuth.Listen, cfg.ForwardAuth.ClientIPHeader)
+	} else {
+		fmt.Printf("Forward auth: false\n")
+	}
 	fmt.Println()
 
 	// Test connection
