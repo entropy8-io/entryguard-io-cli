@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -162,7 +163,7 @@ func TestClientIPTakesTheEntryTheNearestProxyAppended(t *testing.T) {
 }
 
 func newTestServer(s *Store) *Server {
-	srv := NewServer(s, ":0", "X-Forwarded-For")
+	srv := NewServer(s, ":0", "X-Forwarded-For", true)
 	srv.now = func() time.Time { return t0.Add(time.Second) }
 	return srv
 }
@@ -301,4 +302,46 @@ func TestSyncerKeepsTheLastCopyThroughFailures(t *testing.T) {
 	if d := decide(t, store, "preview", "203.0.113.1", now); d.Allowed {
 		t.Fatalf("after revoke: %+v", d)
 	}
+}
+
+func TestMinimalResponsesRevealNothingAboutTheGuard(t *testing.T) {
+	s := NewStore()
+	srv := NewServer(s, ":0", "X-Forwarded-For", false)
+	srv.now = func() time.Time { return t0.Add(time.Second) }
+	h := srv.Handler()
+
+	secrets := []string{"EntryGuard", "entryguard", "preview", "policy", "reason", "192.0.2.1", "not_allowed", "session"}
+	assertBare := func(name string, rec *httptest.ResponseRecorder, wantStatus int) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("%s: status %d, want %d", name, rec.Code, wantStatus)
+		}
+		if got := rec.Body.String(); got != http.StatusText(wantStatus)+"\n" {
+			t.Fatalf("%s: body %q", name, got)
+		}
+		for key, values := range rec.Header() {
+			for _, value := range append(values, key) {
+				for _, secret := range secrets {
+					if strings.Contains(strings.ToLower(value), strings.ToLower(secret)) {
+						t.Fatalf("%s: header %s=%q reveals %q", name, key, values, secret)
+					}
+				}
+			}
+		}
+	}
+
+	rec, _ := call(t, h, "GET", "/authz/preview", "192.0.2.1")
+	assertBare("before first sync", rec, http.StatusServiceUnavailable)
+
+	s.Replace([]Policy{previewPolicy("deny")}, t0)
+	rec, _ = call(t, h, "GET", "/authz/preview", "192.0.2.1")
+	assertBare("not allowed", rec, http.StatusForbidden)
+	rec, _ = call(t, h, "GET", "/authz/other", "192.0.2.1")
+	assertBare("unknown policy looks the same as not allowed", rec, http.StatusForbidden)
+	rec, _ = call(t, h, "GET", "/authz/preview", "")
+	assertBare("no client address", rec, http.StatusForbidden)
+
+	// Allowed requests carry no detail either
+	rec, _ = call(t, h, "GET", "/authz/preview", "198.51.100.7")
+	assertBare("allowed", rec, http.StatusOK)
 }

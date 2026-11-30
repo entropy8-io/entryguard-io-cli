@@ -41,6 +41,10 @@ type ForwardAuthConfig struct {
 	// The last entry of a comma-separated list is used.
 	ClientIPHeader string        `yaml:"client_ip_header"`
 	SyncInterval   time.Duration `yaml:"sync_interval"`
+	// DenyResponse is what a refused request gets back: "minimal" (default, a bare status with
+	// nothing that names EntryGuard or the policy) or "detailed" (JSON with reason, policy and
+	// the client address seen, for setting a gateway up).
+	DenyResponse string `yaml:"deny_response"`
 }
 
 type ServerConfig struct {
@@ -104,6 +108,13 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.ForwardAuth.ClientIPHeader == "" {
 		cfg.ForwardAuth.ClientIPHeader = "X-Forwarded-For"
+	}
+	switch cfg.ForwardAuth.DenyResponse {
+	case "":
+		cfg.ForwardAuth.DenyResponse = "minimal"
+	case "minimal", "detailed":
+	default:
+		return nil, fmt.Errorf("forward_auth.deny_response must be \"minimal\" or \"detailed\", got %q", cfg.ForwardAuth.DenyResponse)
 	}
 	if cfg.ForwardAuth.SyncInterval <= 0 {
 		cfg.ForwardAuth.SyncInterval = 3 * time.Second

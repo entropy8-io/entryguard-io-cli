@@ -188,7 +188,8 @@ func runAgent() error {
 	if cfg.ForwardAuth.Enabled {
 		store := forwardauth.NewStore()
 		faSyncer = forwardauth.NewSyncer(client, store, cfg.ForwardAuth.SyncInterval)
-		faServer = forwardauth.NewServer(store, cfg.ForwardAuth.Listen, cfg.ForwardAuth.ClientIPHeader)
+		faServer = forwardauth.NewServer(store, cfg.ForwardAuth.Listen, cfg.ForwardAuth.ClientIPHeader,
+			cfg.ForwardAuth.DenyResponse == "detailed")
 		go faSyncer.Run()
 		go faServer.Run()
 	}

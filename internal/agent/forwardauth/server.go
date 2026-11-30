@@ -17,16 +17,21 @@ import (
 type Server struct {
 	store          *Store
 	clientIPHeader string
-	httpServer     *http.Server
-	allowed        atomic.Int64
-	denied         atomic.Int64
-	now            func() time.Time
+	// detailed answers with a JSON body and a decision header. Off by default: several gateways
+	// pass the agent's answer through to the client, and a stranger should learn neither what
+	// guards the site nor the policy's name.
+	detailed   bool
+	denyLogs   atomic.Int64 // refusals logged in the current minute
+	httpServer *http.Server
+	allowed    atomic.Int64
+	denied     atomic.Int64
+	now        func() time.Time
 }
 
 // NewServer builds the decision server. clientIPHeader names the request header in which the
 // gateway passes the address it accepted the connection from.
-func NewServer(store *Store, listen, clientIPHeader string) *Server {
-	s := &Server{store: store, clientIPHeader: clientIPHeader, now: time.Now}
+func NewServer(store *Store, listen, clientIPHeader string, detailed bool) *Server {
+	s := &Server{store: store, clientIPHeader: clientIPHeader, detailed: detailed, now: time.Now}
 	s.httpServer = &http.Server{
 		Addr:              listen,
 		Handler:           s.Handler(),
@@ -95,11 +100,33 @@ func (s *Server) handleAuthz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
+	if !decision.Allowed {
+		s.logDenial(body)
+	}
+
 	w.Header().Set("Cache-Control", "no-store")
+	if !s.detailed {
+		// Nothing but the status: no product name, policy name, reason or address
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(decision.Status)
+		_, _ = w.Write([]byte(http.StatusText(decision.Status) + "\n"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-EntryGuard-Decision", decision.Reason)
 	w.WriteHeader(decision.Status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// maxDenyLogsPerMinute keeps a scan from flooding the log; the per-minute summary still counts everything.
+const maxDenyLogsPerMinute = 20
+
+// logDenial is where the reason goes when the response does not carry it.
+func (s *Server) logDenial(body authzBody) {
+	if s.denyLogs.Add(1) > maxDenyLogsPerMinute {
+		return
+	}
+	log.Printf("[forward-auth] refused: policy=%q client=%q reason=%s", body.Policy, body.ClientIP, body.Reason)
 }
 
 // ClientIP reads the client address from a header value. With a comma-separated list it takes
@@ -125,7 +152,11 @@ func ClientIP(header string) (netip.Addr, bool) {
 
 // Run serves until Stop is called.
 func (s *Server) Run() {
-	log.Printf("[forward-auth] listening on %s (client address from %s)", s.httpServer.Addr, s.clientIPHeader)
+	mode := "minimal"
+	if s.detailed {
+		mode = "detailed"
+	}
+	log.Printf("[forward-auth] listening on %s (client address from %s, %s responses)", s.httpServer.Addr, s.clientIPHeader, mode)
 	go s.logCounters()
 	if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[forward-auth] server failed: %v", err)
@@ -143,6 +174,7 @@ func (s *Server) logCounters() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
+		s.denyLogs.Store(0)
 		allowed, denied := s.allowed.Swap(0), s.denied.Swap(0)
 		if allowed+denied > 0 {
 			log.Printf("[forward-auth] last minute: %d allowed, %d denied", allowed, denied)

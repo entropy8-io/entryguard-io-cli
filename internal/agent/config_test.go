@@ -22,6 +22,9 @@ func TestForwardAuthDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	fa := cfg.ForwardAuth
+	if fa.DenyResponse != "minimal" {
+		t.Fatalf("deny_response must default to minimal, got %q", fa.DenyResponse)
+	}
 	if fa.Enabled || fa.Listen != ":9000" || fa.ClientIPHeader != "X-Forwarded-For" || fa.SyncInterval != 3*time.Second {
 		t.Fatalf("defaults: %+v", fa)
 	}
@@ -52,5 +55,16 @@ forward_auth:
 	}
 	if fa.SyncInterval != time.Second {
 		t.Fatalf("sync interval must not go below one second, got %s", fa.SyncInterval)
+	}
+}
+
+func TestDenyResponseSetting(t *testing.T) {
+	base := "server:\n  url: https://x/api/v1\n  api_key: k\nagent:\n  name: a\nforward_auth:\n  deny_response: "
+	cfg, err := LoadConfig(writeConfig(t, base+"detailed\n"))
+	if err != nil || cfg.ForwardAuth.DenyResponse != "detailed" {
+		t.Fatalf("detailed: %v %+v", err, cfg)
+	}
+	if _, err := LoadConfig(writeConfig(t, base+"verbose\n")); err == nil {
+		t.Fatal("an unknown deny_response must be rejected, not silently treated as one of the two")
 	}
 }

@@ -10,3 +10,4 @@ forward_auth:
   listen: ":9000"
   client_ip_header: "X-Forwarded-For"
   sync_interval: 3s
+  deny_response: "minimal"          # "detailed" adds a JSON body with reason and client address; use it while setting a gateway up
