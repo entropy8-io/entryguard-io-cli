@@ -5,6 +5,7 @@
 package forwardauth
 
 import (
+	"crypto/ed25519"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -20,6 +21,16 @@ const (
 	ReasonStaleAllow    = "stale_allow"
 	ReasonStaleDeny     = "stale_deny"
 	ReasonNoClientIP    = "no_client_ip"
+	// ReasonSignInRequired: the policy needs an EntryGuard sign-in and the request had no valid one
+	ReasonSignInRequired = "sign_in_required"
+)
+
+// Modes a policy can be in.
+const (
+	ModeIP       = "ip"
+	ModeIdentity = "identity"
+	ModeEither   = "either"
+	ModeBoth     = "both"
 )
 
 // Policy is one forward-auth resource as EntryGuard sends it.
@@ -29,6 +40,18 @@ type Policy struct {
 	OnStale         string  `json:"onStale"`
 	MaxStaleSeconds int     `json:"maxStaleSeconds"`
 	Entries         []Entry `json:"entries"`
+	// Mode is "ip" (or empty, from an older EntryGuard), "identity", "either" or "both".
+	Mode       string     `json:"mode"`
+	Hosts      []string   `json:"hosts"`
+	Identities []Identity `json:"identities"`
+}
+
+// Identity is a session whose access token may pass the policy until ExpiresAt.
+type Identity struct {
+	SessionID string    `json:"sessionId"`
+	UserID    string    `json:"userId"`
+	Email     string    `json:"email"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // Entry is one allowed range. ExpiresAt is nil for static rules.
@@ -39,8 +62,9 @@ type Entry struct {
 
 // PoliciesResponse is the body of GET /agents/forward-auth/policies.
 type PoliciesResponse struct {
-	Version  string   `json:"version"`
-	Policies []Policy `json:"policies"`
+	Version     string       `json:"version"`
+	Policies    []Policy     `json:"policies"`
+	SigningKeys []SigningKey `json:"signingKeys"`
 }
 
 // Decision is the answer to one authorization request.
@@ -48,6 +72,12 @@ type Decision struct {
 	Allowed bool
 	Status  int
 	Reason  string
+	// SignIn is set when a valid sign-in would change the answer: the server then sends a browser to sign in.
+	SignIn bool
+	// ResourceID of the policy, for the sign-in redirect.
+	ResourceID string
+	// User is the signed-in email when a token was accepted.
+	User string
 }
 
 type compiledEntry struct {
@@ -59,6 +89,9 @@ type compiledPolicy struct {
 	onStaleAllow bool
 	maxStale     time.Duration
 	entries      []compiledEntry
+	mode         string
+	resourceID   string
+	identities   map[string]Identity // by session id
 }
 
 // Store holds the last allowlists received and decides from them. Safe for concurrent use.
@@ -66,10 +99,51 @@ type Store struct {
 	mu         sync.RWMutex
 	policies   map[string]compiledPolicy
 	lastSynced time.Time // zero until the first successful sync
+	keys       map[string]ed25519.PublicKey
+	// grace holds sessions this agent just exchanged a sign-in code for. EntryGuard vouched for them
+	// a moment ago; they are honoured until the next sync lists them or graceFor has passed.
+	grace map[string]time.Time
 }
 
+// graceFor bridges the gap between a sign-in and the next policy sync that lists its session.
+const graceFor = 30 * time.Second
+
 func NewStore() *Store {
-	return &Store{policies: map[string]compiledPolicy{}}
+	return &Store{policies: map[string]compiledPolicy{}, keys: map[string]ed25519.PublicKey{}, grace: map[string]time.Time{}}
+}
+
+// SetSigningKeys replaces the keys tokens are verified with and returns the ids of keys it could not use.
+func (s *Store) SetSigningKeys(keys []SigningKey) []string {
+	parsed, skipped := parseSigningKeys(keys)
+	s.mu.Lock()
+	s.keys = parsed
+	s.mu.Unlock()
+	return skipped
+}
+
+// Grace trusts a session that was just signed in until the next sync can confirm it.
+func (s *Store) Grace(sessionID string, now time.Time) {
+	s.mu.Lock()
+	s.grace[sessionID] = now.Add(graceFor)
+	s.mu.Unlock()
+}
+
+// UsesSignIn reports whether the named policy is in a sign-in mode, and its resource id.
+func (s *Store) UsesSignIn(policy string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.policies[policy]
+	if !ok {
+		return "", false
+	}
+	return p.resourceID, p.mode != ModeIP
+}
+
+// VerifyToken checks a token's signature and expiry with the current keys.
+func (s *Store) VerifyToken(token string, now time.Time) (*TokenClaims, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return verifyToken(token, s.keys, now)
 }
 
 // Replace swaps in a new set of policies and counts as a successful sync. Entries that do not
@@ -80,6 +154,17 @@ func (s *Store) Replace(policies []Policy, now time.Time) (skipped []string) {
 		cp := compiledPolicy{
 			onStaleAllow: p.OnStale == "allow",
 			maxStale:     time.Duration(p.MaxStaleSeconds) * time.Second,
+			mode:         p.Mode,
+			resourceID:   p.ResourceID,
+			identities:   make(map[string]Identity, len(p.Identities)),
+		}
+		switch cp.mode {
+		case ModeIdentity, ModeEither, ModeBoth:
+		default:
+			cp.mode = ModeIP
+		}
+		for _, id := range p.Identities {
+			cp.identities[id.SessionID] = id
 		}
 		if cp.maxStale <= 0 {
 			cp.maxStale = 5 * time.Minute
@@ -105,6 +190,18 @@ func (s *Store) Replace(policies []Policy, now time.Time) (skipped []string) {
 	s.mu.Lock()
 	s.policies = compiled
 	s.lastSynced = now
+	for sid, until := range s.grace {
+		listed := false
+		for _, p := range compiled {
+			if _, ok := p.identities[sid]; ok {
+				listed = true
+				break
+			}
+		}
+		if listed || !now.Before(until) {
+			delete(s.grace, sid)
+		}
+	}
 	s.mu.Unlock()
 	return skipped
 }
@@ -123,8 +220,14 @@ func (s *Store) Ready() bool {
 	return !s.lastSynced.IsZero()
 }
 
-// Decide answers whether addr may pass under the named policy at time now.
+// Decide answers whether addr may pass under the named policy at time now, without a token.
 func (s *Store) Decide(policy string, addr netip.Addr, now time.Time) Decision {
+	return s.DecideRequest(policy, addr, true, "", now)
+}
+
+// DecideRequest answers one authorization request. haveAddr is false when the gateway sent no
+// usable client address; token is the access token from the cookie or header, or "".
+func (s *Store) DecideRequest(policy string, addr netip.Addr, haveAddr bool, token string, now time.Time) Decision {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -143,16 +246,71 @@ func (s *Store) Decide(policy string, addr netip.Addr, now time.Time) Decision {
 		}
 		return Decision{Status: http.StatusServiceUnavailable, Reason: ReasonStaleDeny}
 	}
-	addr = addr.Unmap()
+
+	addrOK := haveAddr && p.addressAllowed(addr.Unmap(), now)
+	if p.mode == ModeIP {
+		if !haveAddr {
+			return Decision{Status: http.StatusForbidden, Reason: ReasonNoClientIP}
+		}
+		if addrOK {
+			return Decision{Allowed: true, Status: http.StatusOK, Reason: ReasonAllowed}
+		}
+		return Decision{Status: http.StatusForbidden, Reason: ReasonNotAllowed}
+	}
+
+	user, signedIn := s.signedIn(p, token, now)
+	allowed := false
+	switch p.mode {
+	case ModeIdentity:
+		allowed = signedIn
+	case ModeEither:
+		allowed = addrOK || signedIn
+	case ModeBoth:
+		allowed = addrOK && signedIn
+	}
+	if allowed {
+		return Decision{Allowed: true, Status: http.StatusOK, Reason: ReasonAllowed, User: user, ResourceID: p.resourceID}
+	}
+	if !signedIn {
+		// A sign-in would help, unless "both" also needs an address this client does not have
+		if p.mode != ModeBoth || addrOK {
+			return Decision{Status: http.StatusUnauthorized, Reason: ReasonSignInRequired, SignIn: true, ResourceID: p.resourceID}
+		}
+	}
+	if !haveAddr {
+		return Decision{Status: http.StatusForbidden, Reason: ReasonNoClientIP}
+	}
+	return Decision{Status: http.StatusForbidden, Reason: ReasonNotAllowed}
+}
+
+func (p compiledPolicy) addressAllowed(addr netip.Addr, now time.Time) bool {
 	for _, e := range p.entries {
 		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
 			continue // expired locally, even if EntryGuard has not told us yet
 		}
 		if e.prefix.Contains(addr) {
-			return Decision{Allowed: true, Status: http.StatusOK, Reason: ReasonAllowed}
+			return true
 		}
 	}
-	return Decision{Status: http.StatusForbidden, Reason: ReasonNotAllowed}
+	return false
+}
+
+// signedIn checks the token and that its session is still live for this policy. Caller holds the read lock.
+func (s *Store) signedIn(p compiledPolicy, token string, now time.Time) (string, bool) {
+	if token == "" {
+		return "", false
+	}
+	claims, err := verifyToken(token, s.keys, now)
+	if err != nil || claims.ResourceID != p.resourceID {
+		return "", false
+	}
+	if id, ok := p.identities[claims.SessionID]; ok && now.Before(id.ExpiresAt) {
+		return claims.Email, true
+	}
+	if until, ok := s.grace[claims.SessionID]; ok && now.Before(until) {
+		return claims.Email, true
+	}
+	return "", false
 }
 
 func parsePrefix(cidr string) (netip.Prefix, error) {

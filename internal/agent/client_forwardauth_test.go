@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -51,5 +52,30 @@ func TestFetchForwardAuthPoliciesReportsApiErrors(t *testing.T) {
 
 	if _, _, _, err := NewClient(server.URL, "eg_test").FetchForwardAuthPolicies(""); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestExchangeForwardAuthCodeSendsTheCodeWithTheAgentKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/agents/forward-auth/exchange" || r.Header.Get("X-API-Key") != "eg_test" {
+			t.Errorf("unexpected call %s %s key=%q", r.Method, r.URL.Path, r.Header.Get("X-API-Key"))
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"code":"c1"}` {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"Invalid or expired code"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"token":"t.o.k","sessionId":"s1","email":"ana@example.com","expiresAt":"2030-01-01T00:00:00Z"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "eg_test")
+	resp, err := client.ExchangeForwardAuthCode("c1")
+	if err != nil || resp.Token != "t.o.k" || resp.SessionID != "s1" || resp.ExpiresAt.Year() != 2030 {
+		t.Fatalf("exchange: %v %+v", err, resp)
+	}
+	if _, err := client.ExchangeForwardAuthCode("used"); err == nil {
+		t.Fatal("a refused code must be an error")
 	}
 }

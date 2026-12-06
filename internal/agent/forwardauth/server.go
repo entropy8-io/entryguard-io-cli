@@ -26,6 +26,15 @@ type Server struct {
 	allowed    atomic.Int64
 	denied     atomic.Int64
 	now        func() time.Time
+	signIn     SignInOptions // zero Exchanger: sign-in policies refuse without redirecting
+}
+
+// EnableSignIn lets browsers sign in to policies in a sign-in mode.
+func (s *Server) EnableSignIn(opts SignInOptions) {
+	if opts.RedirectStatus == 0 {
+		opts.RedirectStatus = http.StatusFound
+	}
+	s.signIn = opts
 }
 
 // NewServer builds the decision server. clientIPHeader names the request header in which the
@@ -77,34 +86,57 @@ func (s *Server) handleAuthz(w http.ResponseWriter, r *http.Request) {
 	policy := r.PathValue("policy")
 	body := authzBody{Policy: policy}
 
-	var decision Decision
-	addr, ok := ClientIP(r.Header.Get(s.clientIPHeader))
-	if !ok {
-		// Without an address there is nothing to check; never fall back to the socket address,
-		// which is the gateway itself
-		decision = Decision{Status: http.StatusForbidden, Reason: ReasonNoClientIP}
-		body.Message = "The gateway did not send the client address in the " + s.clientIPHeader + " header."
-	} else {
-		body.ClientIP = addr.String()
-		decision = s.store.Decide(policy, addr, s.now())
-	}
-
-	body.Allowed = decision.Allowed
-	body.Reason = decision.Reason
-	if decision.Allowed {
-		s.allowed.Add(1)
-	} else {
-		s.denied.Add(1)
-		if body.Message == "" && decision.Reason == ReasonNotAllowed {
-			body.Message = "This address is not allowed. Start an EntryGuard session to get access."
+	// Sign-in paths on the protected host are the agent's own, whatever the decision would be
+	if resourceID, signIn := s.store.UsesSignIn(policy); signIn && s.signIn.Exchanger != nil {
+		o := readOriginal(r)
+		switch o.path() {
+		case CallbackPath:
+			s.finishSignIn(w, r, policy, resourceID, o)
+			return
+		case LogoutPath:
+			s.signOut(w, policy)
+			return
 		}
 	}
 
-	if !decision.Allowed {
+	addr, haveAddr := ClientIP(r.Header.Get(s.clientIPHeader))
+	if haveAddr {
+		body.ClientIP = addr.String()
+	}
+	decision := s.store.DecideRequest(policy, addr, haveAddr, tokenFrom(r, policy), s.now())
+
+	body.Allowed = decision.Allowed
+	body.Reason = decision.Reason
+	switch {
+	case decision.Allowed:
+		s.allowed.Add(1)
+	default:
+		s.denied.Add(1)
+		switch decision.Reason {
+		case ReasonNoClientIP:
+			// Without an address there is nothing to check; never fall back to the socket address,
+			// which is the gateway itself
+			body.Message = "The gateway did not send the client address in the " + s.clientIPHeader + " header."
+		case ReasonNotAllowed:
+			body.Message = "This address is not allowed. Start an EntryGuard session to get access."
+		case ReasonSignInRequired:
+			body.Message = "Sign in with EntryGuard to get access."
+		}
 		s.logDenial(body)
 	}
 
+	if decision.SignIn && s.signIn.Exchanger != nil {
+		if o := readOriginal(r); isNavigation(r, o) {
+			s.startSignIn(w, policy, decision.ResourceID, o)
+			return
+		}
+	}
+
 	w.Header().Set("Cache-Control", "no-store")
+	if decision.Allowed && decision.User != "" {
+		// For the upstream app, if the gateway is set to copy it (it must overwrite any client value)
+		w.Header().Set("X-EntryGuard-User", decision.User)
+	}
 	if !s.detailed {
 		// Nothing but the status: no product name, policy name, reason or address
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

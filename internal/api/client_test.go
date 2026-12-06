@@ -180,3 +180,18 @@ func TestApiErrorsSurfaceTheServerMessage(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+func TestStartSessionReturnsAccessTokensForSignInPolicies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"s1","status":"PENDING","accessTokens":[{"resourceId":"r1","resourceName":"Back office","token":"a.b.c"}]}`))
+	}))
+	defer srv.Close()
+
+	session, err := NewClient(srv.URL, "eg_test_key").StartSession(&StartSessionRequest{Resources: []string{"Back office"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(session.AccessTokens) != 1 || session.AccessTokens[0].Token != "a.b.c" || session.AccessTokens[0].ResourceName != "Back office" {
+		t.Fatalf("access tokens: %+v", session.AccessTokens)
+	}
+}

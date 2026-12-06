@@ -190,6 +190,11 @@ func runAgent() error {
 		faSyncer = forwardauth.NewSyncer(client, store, cfg.ForwardAuth.SyncInterval)
 		faServer = forwardauth.NewServer(store, cfg.ForwardAuth.Listen, cfg.ForwardAuth.ClientIPHeader,
 			cfg.ForwardAuth.DenyResponse == "detailed")
+		faServer.EnableSignIn(forwardauth.SignInOptions{
+			Exchanger:      client,
+			AppURL:         cfg.ForwardAuth.AppURL,
+			RedirectStatus: cfg.ForwardAuth.RedirectStatus,
+		})
 		go faSyncer.Run()
 		go faServer.Run()
 	}

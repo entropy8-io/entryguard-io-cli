@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -45,6 +46,12 @@ type ForwardAuthConfig struct {
 	// nothing that names EntryGuard or the policy) or "detailed" (JSON with reason, policy and
 	// the client address seen, for setting a gateway up).
 	DenyResponse string `yaml:"deny_response"`
+	// AppURL is the EntryGuard app browsers are sent to for sign-in (policies in a sign-in mode).
+	// Defaults to server.url without its /api/v1 suffix.
+	AppURL string `yaml:"app_url"`
+	// RedirectStatus is how the sign-in redirect is answered: 302 (default) for gateways that pass
+	// the agent's answer to the client, 401 for nginx auth_request (see the docs for its config).
+	RedirectStatus int `yaml:"redirect_status"`
 }
 
 type ServerConfig struct {
@@ -116,6 +123,13 @@ func LoadConfig(path string) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("forward_auth.deny_response must be \"minimal\" or \"detailed\", got %q", cfg.ForwardAuth.DenyResponse)
 	}
+	switch cfg.ForwardAuth.RedirectStatus {
+	case 0:
+		cfg.ForwardAuth.RedirectStatus = 302
+	case 302, 303, 401:
+	default:
+		return nil, fmt.Errorf("forward_auth.redirect_status must be 302, 303 or 401, got %d", cfg.ForwardAuth.RedirectStatus)
+	}
 	if cfg.ForwardAuth.SyncInterval <= 0 {
 		cfg.ForwardAuth.SyncInterval = 3 * time.Second
 	}
@@ -127,6 +141,9 @@ func LoadConfig(path string) (*Config, error) {
 
 	if cfg.Server.URL == "" {
 		return nil, fmt.Errorf("server.url is required")
+	}
+	if cfg.ForwardAuth.AppURL == "" {
+		cfg.ForwardAuth.AppURL = strings.TrimSuffix(strings.TrimRight(cfg.Server.URL, "/"), "/api/v1")
 	}
 	if cfg.Server.APIKey == "" {
 		return nil, fmt.Errorf("server.api_key is required")

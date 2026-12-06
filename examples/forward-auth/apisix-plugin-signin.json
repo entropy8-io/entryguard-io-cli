@@ -1,0 +1,12 @@
+{
+  "plugins": {
+    "forward-auth": {
+      "uri": "http://eg-agent.entryguard.svc.cluster.local:9000/authz/backoffice",
+      "request_method": "GET",
+      "request_headers": ["Cookie", "X-EntryGuard-Token", "Accept", "Sec-Fetch-Mode"],
+      "client_headers": ["Location", "Set-Cookie"],
+      "upstream_headers": ["X-EntryGuard-User"],
+      "timeout": 2000
+    }
+  }
+}

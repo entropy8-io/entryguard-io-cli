@@ -87,6 +87,8 @@ to see what you can open.`,
 			output.Info("Waiting for IP rules to apply...")
 			settled, waitErr := client.WaitForSession(session.ID, sessionWaitFor, 2*time.Second)
 			if settled != nil {
+				// Tokens come only with the start answer, never with later reads
+				settled.AccessTokens = session.AccessTokens
 				session = settled
 			}
 			if waitErr != nil {
@@ -104,6 +106,7 @@ to see what you can open.`,
 
 		output.Success("Session started")
 		printSessionSummary(session)
+		printAccessTokens(session)
 		if sessionWait && session.Status != "ACTIVE" {
 			return fmt.Errorf("session ended up %s; see the per-resource errors with: eg session get %s", session.Status, session.ID[:8])
 		}
@@ -294,6 +297,18 @@ func resolveSessionID(client *api.Client, input string) (string, error) {
 		return matches[0], nil
 	default:
 		return "", fmt.Errorf("ambiguous session ID '%s' — matches %d sessions", input, len(matches))
+	}
+}
+
+// printAccessTokens lists the tokens for forward-auth policies that need a sign-in.
+func printAccessTokens(s *api.Session) {
+	if len(s.AccessTokens) == 0 {
+		return
+	}
+	fmt.Println()
+	fmt.Println("Access tokens (send as the X-EntryGuard-Token header; valid until the session ends):")
+	for _, t := range s.AccessTokens {
+		fmt.Printf("  %s: %s\n", t.ResourceName, t.Token)
 	}
 }
 

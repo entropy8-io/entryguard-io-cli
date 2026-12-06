@@ -90,6 +90,16 @@ func (c *Client) FetchForwardAuthPolicies(etag string) (*forwardauth.PoliciesRes
 	return &policies, resp.Header.Get("ETag"), false, nil
 }
 
+// ExchangeForwardAuthCode trades a one-time sign-in code (from a browser arriving at
+// /.entryguard/callback) for an access token.
+func (c *Client) ExchangeForwardAuthCode(code string) (*forwardauth.ExchangeResponse, error) {
+	var resp forwardauth.ExchangeResponse
+	if err := c.doJSON("POST", "/agents/forward-auth/exchange", map[string]string{"code": code}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s

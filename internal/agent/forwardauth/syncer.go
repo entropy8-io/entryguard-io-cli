@@ -63,6 +63,9 @@ func (s *Syncer) SyncOnce() {
 		s.store.MarkSynced(s.now())
 		return
 	}
+	for _, kid := range s.store.SetSigningKeys(resp.SigningKeys) {
+		log.Printf("[forward-auth] ignored a signing key this agent cannot use: %s", kid)
+	}
 	skipped := s.store.Replace(resp.Policies, s.now())
 	for _, entry := range skipped {
 		log.Printf("[forward-auth] ignored an entry that is not an address or range: %s", entry)

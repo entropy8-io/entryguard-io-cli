@@ -96,6 +96,15 @@ type Session struct {
 	ResourceIps      []SessionResourceIp `json:"resourceIps"`
 	CreatedAt        string              `json:"createdAt"`
 	OrganizationName string              `json:"organizationName"`
+	// AccessTokens are returned only when a session starts: one per forward-auth policy that
+	// uses sign-in. Send it as the X-EntryGuard-Token header to pass that policy.
+	AccessTokens []AccessToken `json:"accessTokens,omitempty"`
+}
+
+type AccessToken struct {
+	ResourceID   string `json:"resourceId"`
+	ResourceName string `json:"resourceName"`
+	Token        string `json:"token"`
 }
 
 type StartSessionRequest struct {
