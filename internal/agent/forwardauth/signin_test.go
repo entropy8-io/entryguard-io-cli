@@ -147,7 +147,7 @@ func TestAStoppedSessionLosesAccessAndAFreshSignInBridgesTheNextSync(t *testing.
 	}
 	// Just exchanged by this agent: trusted for a short while
 	store.Grace("s1", signInNow)
-	if !store.DecideRequest("app", netip.Addr{}, false, token, signInNow.Add(10*time.Second)).Allowed {
+	if !store.DecideRequest("app", netip.Addr{}, false, token, signInNow.Add(5*time.Second)).Allowed {
 		t.Fatal("fresh sign-in refused")
 	}
 	if store.DecideRequest("app", netip.Addr{}, false, token, signInNow.Add(graceFor+time.Second)).Allowed {
@@ -325,5 +325,22 @@ func TestNginxStyleRedirectStatusAndEnvoyStylePaths(t *testing.T) {
 	loc, _ := url.Parse(rec.Header().Get("Location"))
 	if loc.Query().Get("return") != "https://admin.example.com/reports/q3?x=1" {
 		t.Fatalf("return URL from the Envoy path: %q", loc.Query().Get("return"))
+	}
+}
+
+func TestStoppingASessionRightAfterASignInEndsAccessAtTheNextSync(t *testing.T) {
+	signer := newSigner(t, "k1")
+	token := signer.token(t, claimsFor("s1", "r1", signInNow.Add(time.Hour)))
+	store := signInStore(t, ModeIdentity, signer, live("s1"))
+
+	// The user signs in again on a session the agent already lists: no grace is added
+	store.Grace("s1", signInNow)
+	if !store.DecideRequest("app", netip.Addr{}, false, token, signInNow).Allowed {
+		t.Fatal("listed session refused")
+	}
+	// A second later the session is stopped; the next sync no longer lists it
+	store.Replace([]Policy{{Name: "app", ResourceID: "r1", MaxStaleSeconds: 300, Mode: ModeIdentity}}, signInNow.Add(3*time.Second))
+	if store.DecideRequest("app", netip.Addr{}, false, token, signInNow.Add(3*time.Second)).Allowed {
+		t.Fatal("stopped session still allowed after the sync that removed it")
 	}
 }

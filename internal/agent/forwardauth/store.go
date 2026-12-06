@@ -106,7 +106,8 @@ type Store struct {
 }
 
 // graceFor bridges the gap between a sign-in and the next policy sync that lists its session.
-const graceFor = 30 * time.Second
+// EntryGuard lists a session as soon as it exists, so this only has to cover one sync interval.
+const graceFor = 10 * time.Second
 
 func NewStore() *Store {
 	return &Store{policies: map[string]compiledPolicy{}, keys: map[string]ed25519.PublicKey{}, grace: map[string]time.Time{}}
@@ -121,11 +122,26 @@ func (s *Store) SetSigningKeys(keys []SigningKey) []string {
 	return skipped
 }
 
-// Grace trusts a session that was just signed in until the next sync can confirm it.
+// Grace trusts a session that was just signed in until the next sync can confirm it. A session the
+// store already lists needs no grace, and must not get any: otherwise stopping it right after a
+// sign-in would leave it working until the grace ran out.
 func (s *Store) Grace(sessionID string, now time.Time) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listed(sessionID) {
+		return
+	}
 	s.grace[sessionID] = now.Add(graceFor)
-	s.mu.Unlock()
+}
+
+// listed reports whether any policy lists the session. Caller holds the lock.
+func (s *Store) listed(sessionID string) bool {
+	for _, p := range s.policies {
+		if _, ok := p.identities[sessionID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // UsesSignIn reports whether the named policy is in a sign-in mode, and its resource id.
@@ -190,15 +206,10 @@ func (s *Store) Replace(policies []Policy, now time.Time) (skipped []string) {
 	s.mu.Lock()
 	s.policies = compiled
 	s.lastSynced = now
+	// A sync that lists a session ends its grace (the list now speaks for it), and so does one
+	// that no longer lists it: EntryGuard has ended it.
 	for sid, until := range s.grace {
-		listed := false
-		for _, p := range compiled {
-			if _, ok := p.identities[sid]; ok {
-				listed = true
-				break
-			}
-		}
-		if listed || !now.Before(until) {
+		if s.listed(sid) || !now.Before(until) {
 			delete(s.grace, sid)
 		}
 	}
